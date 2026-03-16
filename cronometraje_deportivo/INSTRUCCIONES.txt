@@ -1,0 +1,94 @@
+============================================
+SISTEMA DE CRONOMETRAJE DEPORTIVO
+Guía de Instalación y Uso
+============================================
+
+📁 ARCHIVOS DEL PROYECTO:
+-------------------------
+- cronometro.ino    → Código para Arduino UNO
+- cronometro.py     → Aplicación Python (interfaz gráfica)
+- Cronometraje_Deportivo.bat → Acceso directo para Windows
+
+🔧 REQUISITOS:
+--------------
+1. Python 3.8 o superior
+2. Arduino IDE (para cargar el código al Arduino)
+3. Arduino UNO con sensores ultrasónicos HC-SR04
+
+📦 DEPENDENCIAS PYTHON:
+-----------------------
+Las siguientes librerías se instalan automáticamente al ejecutar el .bat:
+- pyserial (comunicación con Arduino)
+- pandas (exportación de resultados)
+- tkinter (viene incluido con Python)
+
+🔌 CONEXIONES ARDUINO:
+----------------------
+Sensor de SALIDA (inicio):
+  - Trig → Pin 9
+  - Echo → Pin 8
+
+Sensor de META (llegada):
+  - Trig → Pin 7
+  - Echo → Pin 6
+
+LEDs del semáforo (opcional):
+  - LED Rojo → Pin 13
+  - LED Amarillo → Pin 12
+  - LED Verde → Pin 11
+
+⚡ INSTALACIÓN:
+---------------
+1. Abrir Arduino IDE
+2. Abrir el archivo "cronometro.ino"
+3. Seleccionar placa: Arduino UNO
+4. Seleccionar el puerto COM correcto
+5. Cargar el programa al Arduino
+
+6. En el archivo cronometro.py, verificar que el puerto sea el correcto:
+   PUERTO_ARDUINO = "COM4"  ← Cambiar según tu puerto
+
+🚀 EJECUCIÓN:
+-------------
+OPCIÓN 1 - Acceso directo (recomendado):
+  - Doble clic en "Cronometraje_Deportivo.bat"
+  - Si deseas un acceso en el escritorio:
+    1. Clic derecho en "Cronometraje_Deportivo.bat"
+    2. Seleccionar "Crear acceso directo"
+    3. Mover el acceso directo al Escritorio
+
+OPCIÓN 2 - Desde consola:
+  - Abrir CMD en la carpeta del proyecto
+  - Ejecutar: python cronometro.py
+
+🎮 USO DE LA APLICACIÓN:
+------------------------
+1. Configurar la distancia en metros (ej: 100)
+2. Configurar la cantidad de corredores
+3. Presionar "Configurar sesión"
+4. Agregar el nombre de cada corredor
+5. Presionar "INICIAR SESIÓN"
+
+Durante la carrera:
+  - ROJO = PREPARADO (corredor en posición)
+  - AMARILLO = LISTO (prepararse para salir)
+  - CUENTA REGRESIVA = 3, 2, 1...
+  - VERDE + ¡YA! = El corredor puede salir cuando quiera
+  - El cronómetro inicia al cruzar el sensor de salida
+  - El cronómetro se detiene al cruzar el sensor de meta
+
+📊 RESULTADOS:
+--------------
+- Los resultados se muestran en la tabla de posiciones
+- Se ordenan automáticamente por tiempo
+- Se exportan a un archivo CSV al finalizar la sesión
+
+❓ SOLUCIÓN DE PROBLEMAS:
+-------------------------
+- "Arduino no conectado": Verificar el puerto COM en el código
+- "Python no encontrado": Instalar Python y agregarlo al PATH
+- Sensores no detectan: Verificar conexiones y distancia (< 50 cm)
+
+============================================
+Desarrollado para cronometraje deportivo
+============================================
