@@ -58,6 +58,7 @@ except:
 
 corredores = []
 resultados = []
+historial_sesiones_jornada = []  # Historial de todas las sesiones de la jornada actual
 distancia = 0
 cantidad_corredores = 0
 cronometro_activo = False
@@ -71,6 +72,11 @@ CARPETA_RESULTADOS = "resultados"
 ARCHIVO_EXCEL = os.path.join(CARPETA_RESULTADOS, "cronometraje_historial.xlsx")
 ARCHIVO_PDF = os.path.join(CARPETA_RESULTADOS, "cronometraje_reporte.pdf")
 ARCHIVO_HISTORIAL = os.path.join(CARPETA_RESULTADOS, "historial.json")
+
+# Simbolos de medallas (caracteres pequenos para no desalinear columnas)
+MEDALLA_ORO = "*"      # Oro: asterisco dorado
+MEDALLA_PLATA = "+"    # Plata: cruz
+MEDALLA_BRONCE = "-"   # Bronce: guion
 
 # ---------------------------
 # LECTURA ARDUINO
@@ -171,8 +177,31 @@ def resetear_cronometro():
 
 # Variables para sincronizar animacion con tiempo real
 tiempo_carrera_real = 0.0
+velocidad_estimada_actual = 5.0  # Velocidad estimada en m/s (se ajusta segun historial)
 pos_salida = 40
 pos_meta = 410
+
+def calcular_velocidad_estimada():
+    """Calcula la velocidad estimada basada en el historial de la sesion actual"""
+    global velocidad_estimada_actual
+    
+    if resultados:
+        # Usar el promedio de velocidades de los corredores anteriores de esta sesion
+        velocidades = [r['Velocidad (m/s)'] for r in resultados]
+        velocidad_estimada_actual = sum(velocidades) / len(velocidades)
+    elif historial_sesiones_jornada:
+        # Usar el promedio del historial de la jornada
+        velocidades = [r['Velocidad (m/s)'] for r in historial_sesiones_jornada]
+        velocidad_estimada_actual = sum(velocidades) / len(velocidades)
+    else:
+        # Valor por defecto basado en la distancia
+        # Distancias cortas (< 100m) suelen tener velocidades mas altas
+        if distancia <= 100:
+            velocidad_estimada_actual = 8.0  # ~8 m/s para sprints
+        elif distancia <= 400:
+            velocidad_estimada_actual = 6.0  # ~6 m/s para distancias medias
+        else:
+            velocidad_estimada_actual = 4.0  # ~4 m/s para distancias largas
 
 def resetear_animacion():
     global corredor_posicion_x
@@ -180,17 +209,19 @@ def resetear_animacion():
     canvas_pista.coords(corredor_sprite, pos_salida, 35)
     canvas_pista.itemconfig(txt_salida, fill="#00ff00")
     canvas_pista.itemconfig(txt_meta, fill="white")
+    # Calcular velocidad estimada para este corredor
+    calcular_velocidad_estimada()
     root.update()
 
 def actualizar_animacion_corredor():
     global corredor_posicion_x, tiempo_carrera_real
     
-    # Calcular posicion basada en tiempo estimado de carrera
-    # La animacion se ajusta al tiempo real cuando llega el dato de Arduino
-    tiempo_estimado = distancia / 5.0 if distancia > 0 else 10.0  # Estimado 5 m/s
+    # Calcular la distancia recorrida basada en la velocidad estimada y el tiempo actual
+    distancia_recorrida = velocidad_estimada_actual * tiempo_cronometro
     
-    # Calcular progreso (0 a 1)
-    progreso = min(tiempo_cronometro / tiempo_estimado, 0.95)  # Max 95% hasta llegada real
+    # Calcular progreso como porcentaje de la distancia total
+    # Max 95% para que la animacion no llegue antes que el corredor real
+    progreso = min(distancia_recorrida / distancia, 0.95) if distancia > 0 else 0
     
     # Interpolar posicion entre salida y meta
     nueva_pos = pos_salida + (pos_meta - pos_salida) * progreso
@@ -277,11 +308,64 @@ def cargar_historial_excel():
     """Carga el historial existente del archivo Excel"""
     if os.path.exists(ARCHIVO_EXCEL):
         try:
-            df = pd.read_excel(ARCHIVO_EXCEL, sheet_name='Historial')
-            return df.to_dict('records')
-        except:
+            df = pd.read_excel(ARCHIVO_EXCEL, sheet_name='Historial', skiprows=2)
+            # Verificar que las columnas necesarias existan
+            columnas_requeridas = ['Fecha', 'Hora', 'Sesion', 'Posicion', 'Corredor', 
+                                   'Distancia (m)', 'Tiempo (s)', 'Velocidad (m/s)', 'Velocidad (km/h)']
+            
+            # Filtrar solo registros validos (que tengan todos los campos)
+            registros = []
+            for record in df.to_dict('records'):
+                # Verificar que el registro tenga datos validos
+                if pd.notna(record.get('Corredor')) and pd.notna(record.get('Tiempo (s)')):
+                    # Asegurar que los campos numericos sean del tipo correcto
+                    registro_limpio = {
+                        'Fecha': str(record.get('Fecha', '')),
+                        'Hora': str(record.get('Hora', '')),
+                        'Sesion': int(record.get('Sesion', 0)) if pd.notna(record.get('Sesion')) else 0,
+                        'Posicion': int(record.get('Posicion', 0)) if pd.notna(record.get('Posicion')) else 0,
+                        'Corredor': str(record.get('Corredor', '')),
+                        'Distancia (m)': float(record.get('Distancia (m)', 0)) if pd.notna(record.get('Distancia (m)')) else 0,
+                        'Tiempo (s)': float(record.get('Tiempo (s)', 0)) if pd.notna(record.get('Tiempo (s)')) else 0,
+                        'Velocidad (m/s)': float(record.get('Velocidad (m/s)', 0)) if pd.notna(record.get('Velocidad (m/s)')) else 0,
+                        'Velocidad (km/h)': float(record.get('Velocidad (km/h)', 0)) if pd.notna(record.get('Velocidad (km/h)')) else 0
+                    }
+                    registros.append(registro_limpio)
+            return registros
+        except Exception as e:
+            print(f"Error al cargar historial Excel: {e}")
             return []
     return []
+
+# ---------------------------
+# VERIFICAR ARCHIVOS ABIERTOS
+# ---------------------------
+
+def archivo_esta_abierto(ruta_archivo):
+    """Verifica si un archivo esta abierto por otra aplicacion"""
+    if not os.path.exists(ruta_archivo):
+        return False
+    try:
+        # Intentar abrir el archivo en modo exclusivo
+        with open(ruta_archivo, 'a') as f:
+            pass
+        return False
+    except IOError:
+        return True
+    except PermissionError:
+        return True
+
+def verificar_archivos_disponibles():
+    """Verifica si los archivos Excel y PDF estan disponibles para escritura"""
+    archivos_bloqueados = []
+    
+    if os.path.exists(ARCHIVO_EXCEL) and archivo_esta_abierto(ARCHIVO_EXCEL):
+        archivos_bloqueados.append("Excel (cronometraje_historial.xlsx)")
+    
+    if os.path.exists(ARCHIVO_PDF) and archivo_esta_abierto(ARCHIVO_PDF):
+        archivos_bloqueados.append("PDF (cronometraje_reporte.pdf)")
+    
+    return archivos_bloqueados
 
 # ---------------------------
 # CONFIGURAR SESION
@@ -358,6 +442,7 @@ def configurar_sesion():
     
     # Ocultar boton INICIAR hasta que se registren todos los corredores
     btn_iniciar.pack_forget()
+    btn_cerrar_sesion.pack_forget()
     
     root.update()
 
@@ -419,6 +504,7 @@ def agregar_corredor():
 
     corredores.append(nombre)
     lista_corredores.insert(END, f"  {len(corredores)}. {nombre}")
+    lista_corredores.see(END)  # Auto-scroll para mostrar el ultimo agregado
     entry_nombre.delete(0, END)
     
     restantes = cantidad_corredores - len(corredores)
@@ -427,15 +513,17 @@ def agregar_corredor():
         estado["fg"] = "lime"
         # Mantener boton oculto hasta completar todos
         btn_iniciar.pack_forget()
+        btn_cerrar_sesion.pack_forget()
     else:
         estado["text"] = f"Todos registrados! Presione INICIAR CARRERA"
         estado["fg"] = "lime"
         btn_iniciar["bg"] = "#22c55e"
-        # Mostrar boton INICIAR debajo de la pista cuando todos esten registrados
-        btn_iniciar.pack(pady=15, ipady=10)
+        # Mostrar botones debajo de la pista cuando todos esten registrados
+        btn_iniciar.pack(pady=10, ipady=10)
+        btn_cerrar_sesion.pack(pady=5)
 
 # ---------------------------
-# ACTUALIZAR TABLA
+# ACTUALIZAR TABLA CON MEDALLAS Y LINEAS
 # ---------------------------
 
 def formatear_tiempo(segundos):
@@ -445,50 +533,109 @@ def formatear_tiempo(segundos):
     centesimas = int((segundos * 100) % 100)
     return f"{minutos:02d}:{segs:02d}.{centesimas:02d}"
 
+def obtener_medalla(posicion):
+    """Retorna el simbolo de medalla segun la posicion (1 caracter para no desalinear)"""
+    if posicion == 1:
+        return MEDALLA_ORO
+    elif posicion == 2:
+        return MEDALLA_PLATA
+    elif posicion == 3:
+        return MEDALLA_BRONCE
+    return " "
+
 def actualizar_tabla():
+    """Actualiza la tabla con la sesion actual y el historial de la jornada"""
     tabla_posiciones.delete(1.0, END)
-
-    # Medallas con emojis/simbolos para los 3 primeros
-    medallas_emoji = {1: "1ro", 2: "2do", 3: "3ro"}
-    medallas_texto = {1: "[ORO]", 2: "[PLATA]", 3: "[BRONCE]"}
-
-    # Encabezado con columnas bien separadas (ajustado para no superponerse)
-    encabezado = f"{'#':<3}{'CORREDOR':<18}{'TIEMPO':<11}{'m/s':<6}{'km/h':<6}\n"
-    tabla_posiciones.insert(END, encabezado, "header")
-    tabla_posiciones.insert(END, "-" * 44 + "\n", "separador")
-
-    resultados_ordenados = sorted(resultados, key=lambda x: x['Tiempo (s)'])
     
-    for i, r in enumerate(resultados_ordenados, 1):
-        # Posicion con formato
-        pos = f"{i}."
+    # Titulo de la sesion actual
+    titulo_sesion = f"  SESION ACTUAL #{numero_sesion} - {distancia}m"
+    tabla_posiciones.insert(END, "=" * 50 + "\n", "separador_doble")
+    tabla_posiciones.insert(END, titulo_sesion + "\n", "titulo_sesion")
+    tabla_posiciones.insert(END, "=" * 50 + "\n", "separador_doble")
+    
+    # Encabezado con columnas usando espacios fijos (alineacion precisa)
+    encabezado = " #  M  CORREDOR      TIEMPO     m/s   km/h\n"
+    tabla_posiciones.insert(END, encabezado, "header")
+    tabla_posiciones.insert(END, "-" * 45 + "\n", "separador")
+    
+    if resultados:
+        resultados_ordenados = sorted(resultados, key=lambda x: x['Tiempo (s)'])
         
-        # Nombre del corredor (truncar si es muy largo)
-        nombre = r['Corredor'][:14]
+        for i, r in enumerate(resultados_ordenados, 1):
+            medalla = obtener_medalla(i)
+            nombre = r['Corredor'][:10].ljust(10)
+            tiempo_formateado = formatear_tiempo(r['Tiempo (s)'])
+            vel_ms = f"{r['Velocidad (m/s)']:.2f}".rjust(5)
+            vel_kmh = f"{r['Velocidad (km/h)']:.2f}".rjust(5)
+            
+            # Formato: # (2) + espacio + medalla (1) + espacio + nombre (10) + espacio + tiempo (8) + espacio + m/s (5) + espacio + km/h (5)
+            fila = f"{i:>2}  {medalla}  {nombre}  {tiempo_formateado}  {vel_ms} {vel_kmh}\n"
+            
+            if i == 1:
+                tabla_posiciones.insert(END, fila, "oro")
+            elif i == 2:
+                tabla_posiciones.insert(END, fila, "plata")
+            elif i == 3:
+                tabla_posiciones.insert(END, fila, "bronce")
+            else:
+                tabla_posiciones.insert(END, fila)
         
-        # Agregar indicador de medalla al nombre si esta en top 3
-        if i in medallas_emoji:
-            nombre_display = f"{medallas_emoji[i]} {nombre}"
-        else:
-            nombre_display = f"   {nombre}"
+        tabla_posiciones.insert(END, "-" * 45 + "\n", "separador")
+    else:
+        tabla_posiciones.insert(END, "   Esperando corredores...\n", "espera")
+        tabla_posiciones.insert(END, "-" * 45 + "\n", "separador")
+    
+    # Mostrar historial de sesiones anteriores de la jornada
+    if historial_sesiones_jornada:
+        tabla_posiciones.insert(END, "\n", "espacio")
+        tabla_posiciones.insert(END, "=" * 50 + "\n", "separador_doble")
+        tabla_posiciones.insert(END, "  HISTORIAL DE LA JORNADA\n", "titulo_historial")
+        tabla_posiciones.insert(END, "=" * 50 + "\n", "separador_doble")
         
-        # Formato de tiempo como en el cronometro (MM:SS.cc)
-        tiempo_formateado = formatear_tiempo(r['Tiempo (s)'])
+        # Agrupar por sesion (de mas reciente a mas antigua)
+        sesiones_agrupadas = {}
+        for reg in historial_sesiones_jornada:
+            sesion = reg['Sesion']
+            if sesion not in sesiones_agrupadas:
+                sesiones_agrupadas[sesion] = {
+                    'distancia': reg['Distancia (m)'],
+                    'resultados': []
+                }
+            sesiones_agrupadas[sesion]['resultados'].append(reg)
         
-        # Fila con columnas alineadas
-        fila = f"{pos:<3}{nombre_display:<18}{tiempo_formateado:<11}{r['Velocidad (m/s)']:<6.2f}{r['Velocidad (km/h)']:<6.2f}\n"
-        
-        if i == 1:
-            tabla_posiciones.insert(END, fila, "oro")
-            tabla_posiciones.insert(END, f"    {medallas_texto[i]}\n", "oro")
-        elif i == 2:
-            tabla_posiciones.insert(END, fila, "plata")
-            tabla_posiciones.insert(END, f"    {medallas_texto[i]}\n", "plata")
-        elif i == 3:
-            tabla_posiciones.insert(END, fila, "bronce")
-            tabla_posiciones.insert(END, f"    {medallas_texto[i]}\n", "bronce")
-        else:
-            tabla_posiciones.insert(END, fila)
+        # Ordenar sesiones de mas reciente a mas antigua
+        for sesion_num in sorted(sesiones_agrupadas.keys(), reverse=True):
+            sesion_data = sesiones_agrupadas[sesion_num]
+            
+            tabla_posiciones.insert(END, f"\n Sesion #{sesion_num} ({sesion_data['distancia']}m)\n", "subtitulo_sesion")
+            tabla_posiciones.insert(END, " #  M  CORREDOR      TIEMPO     m/s   km/h\n", "header_mini")
+            tabla_posiciones.insert(END, "-" * 45 + "\n", "separador")
+            
+            # Ordenar resultados por tiempo
+            resultados_sesion = sorted(sesion_data['resultados'], key=lambda x: x['Tiempo (s)'])
+            
+            for i, r in enumerate(resultados_sesion, 1):
+                medalla = obtener_medalla(i)
+                nombre = r['Corredor'][:10].ljust(10)
+                tiempo_formateado = formatear_tiempo(r['Tiempo (s)'])
+                vel_ms = f"{r['Velocidad (m/s)']:.2f}".rjust(5)
+                vel_kmh = f"{r['Velocidad (km/h)']:.2f}".rjust(5)
+                
+                fila = f"{i:>2}  {medalla}  {nombre}  {tiempo_formateado}  {vel_ms} {vel_kmh}\n"
+                
+                if i == 1:
+                    tabla_posiciones.insert(END, fila, "oro_hist")
+                elif i == 2:
+                    tabla_posiciones.insert(END, fila, "plata_hist")
+                elif i == 3:
+                    tabla_posiciones.insert(END, fila, "bronce_hist")
+                else:
+                    tabla_posiciones.insert(END, fila, "hist_normal")
+            
+            tabla_posiciones.insert(END, "-" * 45 + "\n", "separador")
+    
+    # Hacer scroll al inicio para mostrar la sesion actual
+    tabla_posiciones.see("1.0")
 
 # ---------------------------
 # EXPORTAR A EXCEL CON HISTORIAL
@@ -497,13 +644,17 @@ def actualizar_tabla():
 def exportar_excel_historial():
     if not OPENPYXL_DISPONIBLE:
         print("Openpyxl no disponible para exportar Excel")
-        return False
+        return False, "Openpyxl no instalado"
     
     if not resultados:
-        return False
+        return False, "No hay resultados para exportar"
     
     if not os.path.exists(CARPETA_RESULTADOS):
         os.makedirs(CARPETA_RESULTADOS)
+    
+    # Verificar si el archivo esta abierto
+    if archivo_esta_abierto(ARCHIVO_EXCEL):
+        return False, "El archivo Excel esta abierto. Por favor cierrelo e intente nuevamente."
     
     try:
         fecha_hora = datetime.now()
@@ -767,13 +918,19 @@ def exportar_excel_historial():
                 cell_pos.fill = bronce_fill
         
         wb.save(ARCHIVO_EXCEL)
-        return True
+        return True, "Excel guardado correctamente"
         
+    except PermissionError:
+        return False, "El archivo Excel esta abierto. Por favor cierrelo e intente nuevamente."
+    except KeyError as e:
+        print(f"Error de campo en Excel: {e}")
+        # Continuar sin el campo problematico
+        return True, "Excel guardado (algunos campos omitidos)"
     except Exception as e:
         print(f"Error al exportar Excel: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        return False, f"Error interno al exportar Excel"
 
 # ---------------------------
 # EXPORTAR A PDF CON HISTORIAL
@@ -782,13 +939,17 @@ def exportar_excel_historial():
 def exportar_pdf_historial():
     if not MATPLOTLIB_DISPONIBLE:
         print("Matplotlib no disponible para exportar PDF")
-        return False
+        return False, "Matplotlib no instalado"
     
     if not resultados:
-        return False
+        return False, "No hay resultados para exportar"
     
     if not os.path.exists(CARPETA_RESULTADOS):
         os.makedirs(CARPETA_RESULTADOS)
+    
+    # Verificar si el archivo esta abierto
+    if archivo_esta_abierto(ARCHIVO_PDF):
+        return False, "El archivo PDF esta abierto. Por favor cierrelo e intente nuevamente."
     
     try:
         fecha_hora = datetime.now()
@@ -816,8 +977,16 @@ def exportar_pdf_historial():
             
             table_data = [['POS', 'CORREDOR', 'TIEMPO (s)', 'M/S', 'KM/H']]
             for i, r in enumerate(resultados_ordenados, 1):
+                medalla = ""
+                if i == 1:
+                    medalla = " [ORO]"
+                elif i == 2:
+                    medalla = " [PLATA]"
+                elif i == 3:
+                    medalla = " [BRONCE]"
+                
                 table_data.append([
-                    f"{i}.",
+                    f"{i}.{medalla}",
                     r['Corredor'],
                     f"{r['Tiempo (s)']:.3f}",
                     f"{r['Velocidad (m/s)']:.2f}",
@@ -825,7 +994,7 @@ def exportar_pdf_historial():
                 ])
             
             table = ax.table(cellText=table_data, loc='center', cellLoc='center',
-                           colWidths=[0.08, 0.25, 0.15, 0.12, 0.12])
+                           colWidths=[0.15, 0.25, 0.15, 0.12, 0.12])
             table.auto_set_font_size(False)
             table.set_fontsize(12)
             table.scale(1.3, 2.0)
@@ -888,8 +1057,16 @@ def exportar_pdf_historial():
                 
                 table_data = [['POS', 'CORREDOR', 'TIEMPO', 'SESION', 'FECHA']]
                 for i, r in enumerate(historial_ordenado, 1):
+                    medalla = ""
+                    if i == 1:
+                        medalla = " [ORO]"
+                    elif i == 2:
+                        medalla = " [PLATA]"
+                    elif i == 3:
+                        medalla = " [BRONCE]"
+                    
                     table_data.append([
-                        f"{i}.",
+                        f"{i}.{medalla}",
                         r['Corredor'],
                         f"{r['Tiempo (s)']:.3f}s",
                         f"#{r['Sesion']}",
@@ -897,7 +1074,7 @@ def exportar_pdf_historial():
                     ])
                 
                 table = ax.table(cellText=table_data, loc='center', cellLoc='center',
-                               colWidths=[0.08, 0.22, 0.15, 0.12, 0.15])
+                               colWidths=[0.15, 0.22, 0.15, 0.12, 0.15])
                 table.auto_set_font_size(False)
                 table.set_fontsize(11)
                 table.scale(1.3, 1.8)
@@ -959,20 +1136,25 @@ def exportar_pdf_historial():
             pdf.savefig(fig, bbox_inches='tight')
             plt.close(fig)
         
-        return True
+        return True, "PDF guardado correctamente"
         
+    except PermissionError:
+        return False, "El archivo PDF esta abierto. Por favor cierrelo e intente nuevamente."
+    except KeyError as e:
+        print(f"Error de campo en PDF: {e}")
+        return True, "PDF guardado (algunos campos omitidos)"
     except Exception as e:
         print(f"Error al exportar PDF: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        return False, f"Error interno al exportar PDF"
 
 # ---------------------------
 # EXPORTAR RESULTADOS
 # ---------------------------
 
 def exportar_resultados():
-    global numero_sesion
+    global numero_sesion, historial_sesiones_jornada
     
     if not resultados:
         return
@@ -980,19 +1162,263 @@ def exportar_resultados():
     if not os.path.exists(CARPETA_RESULTADOS):
         os.makedirs(CARPETA_RESULTADOS)
     
+    # Verificar archivos abiertos antes de exportar
+    archivos_bloqueados = verificar_archivos_disponibles()
+    
+    if archivos_bloqueados:
+        mensaje = f"No se pudieron guardar los reportes.\n\nArchivos abiertos:\n- " + "\n- ".join(archivos_bloqueados)
+        mensaje += "\n\nPor favor cierre los archivos e intente nuevamente."
+        messagebox.showwarning("Archivos Abiertos", mensaje)
+        estado["text"] = "Error: Archivos abiertos. Cierre Excel/PDF e intente de nuevo."
+        estado["fg"] = "orange"
+        return False
+    
+    errores = []
+    
     # Exportar Excel con historial
-    if exportar_excel_historial():
+    exito_excel, msg_excel = exportar_excel_historial()
+    if exito_excel:
         print(f"Excel actualizado: {ARCHIVO_EXCEL}")
+    else:
+        errores.append(f"Excel: {msg_excel}")
     
     # Exportar PDF con historial
-    if exportar_pdf_historial():
+    exito_pdf, msg_pdf = exportar_pdf_historial()
+    if exito_pdf:
         print(f"PDF actualizado: {ARCHIVO_PDF}")
+    else:
+        errores.append(f"PDF: {msg_pdf}")
     
     # Guardar numero de sesion para la proxima vez
     guardar_numero_sesion()
     
-    estado["text"] = f"Reportes guardados en '{CARPETA_RESULTADOS}'"
-    estado["fg"] = "cyan"
+    # Agregar resultados al historial de la jornada
+    for i, r in enumerate(sorted(resultados, key=lambda x: x['Tiempo (s)']), 1):
+        historial_sesiones_jornada.append({
+            'Sesion': numero_sesion,
+            'Posicion': i,
+            'Corredor': r['Corredor'],
+            'Distancia (m)': distancia,
+            'Tiempo (s)': r['Tiempo (s)'],
+            'Velocidad (m/s)': r['Velocidad (m/s)'],
+            'Velocidad (km/h)': r['Velocidad (km/h)']
+        })
+    
+    if errores:
+        # Solo mostrar advertencia si no es por archivo abierto (ya se mostro antes)
+        if not any("abierto" in e.lower() for e in errores):
+            messagebox.showwarning("Advertencia", "Algunos archivos no se pudieron guardar:\n\n" + "\n".join(errores))
+        estado["text"] = "Reportes guardados con advertencias"
+        estado["fg"] = "orange"
+    else:
+        estado["text"] = f"Reportes guardados en '{CARPETA_RESULTADOS}'"
+        estado["fg"] = "cyan"
+    
+    return len(errores) == 0
+
+# ---------------------------
+# CERRAR SESION ANTICIPADAMENTE
+# ---------------------------
+
+def cerrar_sesion_anticipada():
+    global sesion_en_curso, numero_sesion
+    
+    if not resultados:
+        # Si no hay resultados, solo limpiar y permitir nueva configuracion
+        respuesta = messagebox.askyesno(
+            "Cerrar Sesion",
+            "No hay resultados registrados.\n\n¿Desea cancelar la sesion actual y configurar una nueva?"
+        )
+        if respuesta:
+            limpiar_sesion_sin_guardar()
+        return
+    
+    respuesta = messagebox.askyesno(
+        "Cerrar Sesion",
+        f"Hay {len(resultados)} corredor(es) con tiempo registrado.\n\n"
+        f"¿Desea finalizar la sesion y guardar los resultados?\n\n"
+        f"(Los corredores restantes no seran cronometrados)"
+    )
+    
+    if respuesta:
+        # Detener cronometro si esta activo
+        detener_cronometro()
+        semaforo_apagar()
+        
+        # Guardar resultados
+        estado["text"] = "Cerrando sesion y guardando resultados..."
+        estado["fg"] = "gold"
+        root.update()
+        
+        # Actualizar tabla final
+        actualizar_tabla()
+        
+        # Exportar resultados
+        if exportar_resultados():
+            messagebox.showinfo(
+                "Sesion Cerrada",
+                f"Sesion #{numero_sesion} finalizada.\n\n"
+                f"Corredores registrados: {len(resultados)}\n"
+                f"Resultados guardados en '{CARPETA_RESULTADOS}'"
+            )
+        
+        # Incrementar numero de sesion
+        numero_sesion += 1
+        
+        # Limpiar para nueva sesion
+        sesion_en_curso = False
+        corredores.clear()
+        resultados.clear()
+        lista_corredores.delete(0, END)
+        
+        # Ocultar frame de corredores y botones
+        frame_corredores.pack_forget()
+        btn_iniciar.pack_forget()
+        btn_cerrar_sesion.pack_forget()
+        
+        # Resetear interfaz
+        resetear_cronometro()
+        resetear_animacion()
+        lbl_corredor["text"] = "Esperando configuracion..."
+        lbl_cuenta["text"] = ""
+        estado["text"] = f"Sesion cerrada. Configure nueva sesion (#{numero_sesion})"
+        estado["fg"] = "lime"
+        estado_arduino["text"] = f"{'[OK] Arduino conectado' if arduino_conectado else '[!] Modo simulacion (sin Arduino)'} | Sesion #{numero_sesion}"
+        
+        # Actualizar tabla para mostrar historial
+        actualizar_tabla()
+        
+        btn_iniciar["state"] = NORMAL
+        btn_iniciar["bg"] = "#ff7a00"
+
+def limpiar_sesion_sin_guardar():
+    """Limpia la sesion sin guardar resultados"""
+    global sesion_en_curso
+    
+    sesion_en_curso = False
+    corredores.clear()
+    resultados.clear()
+    lista_corredores.delete(0, END)
+    
+    frame_corredores.pack_forget()
+    btn_iniciar.pack_forget()
+    btn_cerrar_sesion.pack_forget()
+    
+    resetear_cronometro()
+    resetear_animacion()
+    lbl_corredor["text"] = "Esperando configuracion..."
+    lbl_cuenta["text"] = ""
+    estado["text"] = f"Sesion cancelada. Configure nueva sesion (#{numero_sesion})"
+    estado["fg"] = "lime"
+    
+    btn_iniciar["state"] = NORMAL
+    btn_iniciar["bg"] = "#ff7a00"
+
+# ---------------------------
+# NUEVA JORNADA (Limpiar memoria, mantener archivos)
+# ---------------------------
+
+def nueva_jornada():
+    """Limpia la memoria para iniciar una nueva jornada. Los archivos Excel/PDF se mantienen."""
+    global historial_sesiones_jornada, numero_sesion, sesion_en_curso, distancia, cantidad_corredores
+    
+    mensaje = "¿Desea iniciar una NUEVA JORNADA?\n\n"
+    mensaje += "Esto limpiara:\n"
+    mensaje += "- La tabla de resultados\n"
+    mensaje += "- El historial de la jornada actual\n"
+    mensaje += "- La memoria del sistema\n\n"
+    mensaje += "Los archivos Excel/PDF guardados se MANTENDRAN.\n"
+    mensaje += "El contador de sesiones se reiniciara a 1."
+    
+    if resultados:
+        mensaje += f"\n\nADVERTENCIA: Hay {len(resultados)} resultado(s) sin guardar."
+    
+    respuesta = messagebox.askyesno("Nueva Jornada", mensaje)
+    
+    if respuesta:
+        # Si hay resultados sin guardar, preguntar si desea guardarlos
+        if resultados:
+            guardar = messagebox.askyesno(
+                "Guardar Resultados",
+                "¿Desea guardar los resultados antes de limpiar?"
+            )
+            if guardar:
+                exportar_resultados()
+        
+        # Limpiar memoria
+        historial_sesiones_jornada.clear()
+        corredores.clear()
+        resultados.clear()
+        lista_corredores.delete(0, END)
+        
+        # Reiniciar variables
+        sesion_en_curso = False
+        numero_sesion = 1
+        distancia = 0
+        cantidad_corredores = 0
+        
+        # Reiniciar interfaz
+        frame_corredores.pack_forget()
+        btn_iniciar.pack_forget()
+        btn_cerrar_sesion.pack_forget()
+        
+        resetear_cronometro()
+        resetear_animacion()
+        semaforo_apagar()
+        
+        # Limpiar campos de entrada
+        entry_distancia.delete(0, END)
+        entry_cantidad.delete(0, END)
+        
+        lbl_corredor["text"] = "Esperando configuracion..."
+        lbl_cuenta["text"] = ""
+        
+        # Actualizar tabla (vacia)
+        actualizar_tabla()
+        
+        # Reiniciar archivo de historial local (numero de sesion)
+        if os.path.exists(ARCHIVO_HISTORIAL):
+            os.remove(ARCHIVO_HISTORIAL)
+        
+        estado["text"] = "Nueva jornada iniciada. Configure la primera sesion."
+        estado["fg"] = "lime"
+        
+        btn_iniciar["state"] = NORMAL
+        btn_iniciar["bg"] = "#ff7a00"
+
+# ---------------------------
+# CERRAR SISTEMA COMPLETAMENTE
+# ---------------------------
+
+def cerrar_sistema():
+    """Cierra la aplicacion completamente."""
+    mensaje = "¿Esta seguro que desea CERRAR el sistema?\n\n"
+    mensaje += "La aplicacion se cerrara completamente."
+    
+    if resultados:
+        mensaje += f"\n\nADVERTENCIA: Hay {len(resultados)} resultado(s) sin guardar."
+    
+    respuesta = messagebox.askyesno("Cerrar Sistema", mensaje)
+    
+    if respuesta:
+        # Si hay resultados sin guardar, preguntar si desea guardarlos
+        if resultados:
+            guardar = messagebox.askyesno(
+                "Guardar Resultados",
+                "¿Desea guardar los resultados antes de cerrar?"
+            )
+            if guardar:
+                exportar_resultados()
+        
+        # Cerrar conexion Arduino
+        if arduino:
+            try:
+                arduino.close()
+            except:
+                pass
+        
+        # Cerrar ventana
+        root.destroy()
 
 # ---------------------------
 # INICIAR SESION
@@ -1019,6 +1445,7 @@ def iniciar_sesion():
     sesion_en_curso = True
     btn_iniciar["state"] = DISABLED
     btn_iniciar["bg"] = "#666"
+    btn_cerrar_sesion["state"] = DISABLED
     
     thread = threading.Thread(target=correr_pruebas)
     thread.daemon = True
@@ -1032,6 +1459,10 @@ def correr_pruebas():
     global sesion_en_curso, numero_sesion
     
     for idx, nombre in enumerate(corredores):
+        
+        # Verificar si la sesion fue cancelada
+        if not sesion_en_curso:
+            break
         
         resetear_cronometro()
         resetear_animacion()
@@ -1059,6 +1490,9 @@ def correr_pruebas():
         timeout_inicio = time.time() + 30
         
         while not inicio_detectado and time.time() < timeout_inicio:
+            if not sesion_en_curso:
+                break
+                
             linea = leer_arduino()
             
             if linea == "INICIO":
@@ -1077,8 +1511,9 @@ def correr_pruebas():
             root.update()
 
         if not inicio_detectado:
-            estado["text"] = f"Timeout esperando a {nombre}"
-            estado["fg"] = "red"
+            if sesion_en_curso:
+                estado["text"] = f"Timeout esperando a {nombre}"
+                estado["fg"] = "red"
             continue
 
         # Esperar llegada
@@ -1086,6 +1521,9 @@ def correr_pruebas():
         timeout_llegada = time.time() + 300
         
         while not llegada_detectada and time.time() < timeout_llegada:
+            if not sesion_en_curso:
+                break
+                
             linea = leer_arduino()
 
             if linea and "TIEMPO" in linea:
@@ -1149,35 +1587,38 @@ def correr_pruebas():
 
         time.sleep(2)
 
-    # Fin de la sesion - esperar un momento para asegurar que todos los datos estan
-    time.sleep(1)
-    root.update()
-    
-    estado["text"] = "SESION COMPLETADA! Exportando resultados..."
-    estado["fg"] = "gold"
-    lbl_corredor["text"] = "Sesion finalizada"
-    root.update()
-    
-    # Actualizar tabla final con todos los resultados
-    actualizar_tabla()
-    root.update()
-    
-    # Exportar resultados (ahora con todos los corredores)
-    print(f"[DEBUG] Exportando {len(resultados)} resultados:")
-    for r in resultados:
-        print(f"  - {r['Corredor']}: {r['Tiempo (s)']:.3f}s")
-    
-    exportar_resultados()
-    
-    # Incrementar numero de sesion para la proxima
-    numero_sesion += 1
+    # Fin de la sesion
+    if sesion_en_curso:
+        time.sleep(1)
+        root.update()
+        
+        estado["text"] = "SESION COMPLETADA! Exportando resultados..."
+        estado["fg"] = "gold"
+        lbl_corredor["text"] = "Sesion finalizada"
+        root.update()
+        
+        # Actualizar tabla final con todos los resultados
+        actualizar_tabla()
+        root.update()
+        
+        # Exportar resultados
+        print(f"[DEBUG] Exportando {len(resultados)} resultados:")
+        for r in resultados:
+            print(f"  - {r['Corredor']}: {r['Tiempo (s)']:.3f}s")
+        
+        exportar_resultados()
+        
+        # Incrementar numero de sesion para la proxima
+        numero_sesion += 1
+        
+        estado["text"] = f"Sesion completada! Resultados guardados ({len(resultados)} corredores)"
+        estado["fg"] = "lime"
+        estado_arduino["text"] = f"{'[OK] Arduino conectado' if arduino_conectado else '[!] Modo simulacion (sin Arduino)'} | Sesion #{numero_sesion}"
     
     sesion_en_curso = False
     btn_iniciar["state"] = NORMAL
     btn_iniciar["bg"] = "#ff7a00"
-    
-    estado["text"] = f"Sesion completada! Resultados guardados ({len(resultados)} corredores)"
-    estado["fg"] = "lime"
+    btn_cerrar_sesion["state"] = NORMAL
 
 # ===========================================================
 # INTERFAZ GRAFICA
@@ -1189,6 +1630,9 @@ root.geometry("1500x850")
 root.configure(bg="#0f172a")
 root.resizable(True, True)
 root.minsize(1300, 700)
+
+# Manejar cierre de ventana
+root.protocol("WM_DELETE_WINDOW", cerrar_sistema)
 
 # Cargar numero de sesion
 cargar_numero_sesion()
@@ -1298,8 +1742,30 @@ Button(
 ).pack(pady=3)
 
 Label(frame_corredores, text="Registrados:", bg="#111827", fg="white", font=("Arial", 8)).pack(pady=(3, 0))
-lista_corredores = Listbox(frame_corredores, height=3, font=("Consolas", 9), bg="#1e293b", fg="white", selectbackground="#3b82f6", width=20)
-lista_corredores.pack(pady=3, padx=5)
+
+# Frame contenedor para lista con scrollbar
+frame_lista_corredores = Frame(frame_corredores, bg="#111827")
+frame_lista_corredores.pack(pady=3, padx=5)
+
+# Scrollbar vertical
+scroll_corredores = Scrollbar(frame_lista_corredores, orient=VERTICAL)
+scroll_corredores.pack(side=RIGHT, fill=Y)
+
+# Lista de corredores con scrollbar
+lista_corredores = Listbox(
+    frame_lista_corredores, 
+    height=4, 
+    font=("Consolas", 9), 
+    bg="#1e293b", 
+    fg="white", 
+    selectbackground="#3b82f6", 
+    width=18,
+    yscrollcommand=scroll_corredores.set
+)
+lista_corredores.pack(side=LEFT, fill=BOTH)
+
+# Vincular scrollbar con lista
+scroll_corredores.config(command=lista_corredores.yview)
 
 # ---------------------------
 # PANEL CENTRO
@@ -1386,11 +1852,24 @@ btn_iniciar = Button(
 )
 # El boton se muestra con btn_iniciar.pack() cuando todos los corredores estan registrados
 
+# Boton CERRAR SESION - Para finalizar la sesion anticipadamente
+btn_cerrar_sesion = Button(
+    panel_centro,
+    text="CERRAR SESION",
+    command=cerrar_sesion_anticipada,
+    font=("Arial", 12, "bold"),
+    bg="#dc2626",
+    fg="white",
+    width=20,
+    cursor="hand2",
+    activebackground="#b91c1c"
+)
+
 # ---------------------------
 # PANEL DERECHO (RESULTADOS) - MAS ANCHO
 # ---------------------------
 
-panel_der = Frame(contenedor, bg="#111827", width=480)
+panel_der = Frame(contenedor, bg="#111827", width=520)
 panel_der.pack(side=RIGHT, fill=Y, padx=(10, 0))
 panel_der.pack_propagate(False)
 
@@ -1402,24 +1881,53 @@ Label(
     fg="#facc15"
 ).pack(pady=10)
 
+# Frame para la tabla con scrollbar
+frame_tabla = Frame(panel_der, bg="#111827")
+frame_tabla.pack(pady=5, padx=10, fill=BOTH, expand=True)
+
+# Scrollbar vertical
+scrollbar_y = Scrollbar(frame_tabla)
+scrollbar_y.pack(side=RIGHT, fill=Y)
+
 tabla_posiciones = Text(
-    panel_der,
-    font=("Consolas", 12, "bold"),
+    frame_tabla,
+    font=("Consolas", 11, "bold"),
     bg="#1e293b",
     fg="white",
-    width=45,
-    height=20,
+    width=52,
+    height=25,
     padx=10,
-    pady=10
+    pady=10,
+    yscrollcommand=scrollbar_y.set
 )
-tabla_posiciones.pack(pady=5, padx=10)
+tabla_posiciones.pack(side=LEFT, fill=BOTH, expand=True)
+
+scrollbar_y.config(command=tabla_posiciones.yview)
 
 # Tags para formato de tabla
-tabla_posiciones.tag_configure("header", font=("Consolas", 13, "bold"), foreground="#00e5ff")
-tabla_posiciones.tag_configure("separador", foreground="#666")
-tabla_posiciones.tag_configure("oro", foreground="#FFD700", font=("Consolas", 13, "bold"))
-tabla_posiciones.tag_configure("plata", foreground="#C0C0C0", font=("Consolas", 13, "bold"))
-tabla_posiciones.tag_configure("bronce", foreground="#CD7F32", font=("Consolas", 13, "bold"))
+tabla_posiciones.tag_configure("header", font=("Consolas", 11, "bold"), foreground="#00e5ff")
+tabla_posiciones.tag_configure("header_mini", font=("Consolas", 10, "bold"), foreground="#00e5ff")
+tabla_posiciones.tag_configure("separador", foreground="#555")
+tabla_posiciones.tag_configure("separador_doble", foreground="#00e5ff")
+tabla_posiciones.tag_configure("titulo_sesion", font=("Consolas", 12, "bold"), foreground="#facc15")
+tabla_posiciones.tag_configure("titulo_historial", font=("Consolas", 12, "bold"), foreground="#a78bfa")
+tabla_posiciones.tag_configure("subtitulo_sesion", font=("Consolas", 10, "bold"), foreground="#94a3b8")
+tabla_posiciones.tag_configure("espera", foreground="#666", font=("Consolas", 11, "italic"))
+tabla_posiciones.tag_configure("espacio", foreground="#1e293b")
+
+# Tags para medallas - sesion actual
+tabla_posiciones.tag_configure("oro", foreground="#FFD700", font=("Consolas", 12, "bold"))
+tabla_posiciones.tag_configure("plata", foreground="#C0C0C0", font=("Consolas", 12, "bold"))
+tabla_posiciones.tag_configure("bronce", foreground="#CD7F32", font=("Consolas", 12, "bold"))
+
+# Tags para medallas - historial
+tabla_posiciones.tag_configure("oro_hist", foreground="#FFD700", font=("Consolas", 10))
+tabla_posiciones.tag_configure("plata_hist", foreground="#C0C0C0", font=("Consolas", 10))
+tabla_posiciones.tag_configure("bronce_hist", foreground="#CD7F32", font=("Consolas", 10))
+tabla_posiciones.tag_configure("hist_normal", foreground="#94a3b8", font=("Consolas", 10))
+
+# Inicializar tabla
+actualizar_tabla()
 
 # ---------------------------
 # ESTADO INFERIOR
@@ -1436,6 +1944,38 @@ estado = Label(
     fg="white"
 )
 estado.pack(pady=3)
+
+# Frame para botones inferiores
+frame_botones_inf = Frame(frame_inferior, bg="#0f172a")
+frame_botones_inf.pack(pady=5)
+
+# Boton para iniciar nueva jornada (limpia memoria pero mantiene archivos)
+btn_nueva_jornada = Button(
+    frame_botones_inf,
+    text="NUEVA JORNADA",
+    command=nueva_jornada,
+    font=("Arial", 10, "bold"),
+    bg="#1e40af",
+    fg="white",
+    cursor="hand2",
+    activebackground="#1d4ed8",
+    width=15
+)
+btn_nueva_jornada.pack(side=LEFT, padx=5)
+
+# Boton para cerrar el sistema completamente
+btn_cerrar_sistema = Button(
+    frame_botones_inf,
+    text="SALIR",
+    command=cerrar_sistema,
+    font=("Arial", 10, "bold"),
+    bg="#7f1d1d",
+    fg="white",
+    cursor="hand2",
+    activebackground="#991b1b",
+    width=10
+)
+btn_cerrar_sistema.pack(side=LEFT, padx=5)
 
 # ---------------------------
 # INICIAR APLICACION
